@@ -5,6 +5,7 @@
 #include "Utils.h"
 #include <map>
 #include <vector>
+#include <charconv>
 #include <cstring>
 #include <ctime>
 #include <sstream>
@@ -350,7 +351,7 @@ qbool CMongoDB::setAggregate(EXTCompInfo *pEci)
 // Execute a find query using the filter and return the results in the provided EXTqlist.
 qbool CMongoDB::find(EXTCompInfo *pEci)
 {
-   if (!validateFind())
+   if (!validateConnectionParams())
       return qfalse;
 
    std::unique_ptr<EXTqlist> retList(getListFromEXTCompInfo(pEci, 1, false));
@@ -382,6 +383,17 @@ qbool CMongoDB::find(EXTCompInfo *pEci)
       opts = bson_new_from_json(reinterpret_cast<const uint8_t *>(m_opts.c_str()), static_cast<ssize_t>(m_opts.size()), &optsErr);
       if (!opts) {
          m_errorMessage = std::string("Invalid opts JSON: ") + optsErr.message;
+         bson_destroy(filter);
+         mongoc_collection_destroy(collection);
+         releaseClient(client);
+         return qfalse;
+      }
+
+      // The projection accepts aggregation expressions (e.g. $function), so opts are checked too.
+      std::string forbiddenOp;
+      if (containsForbiddenOperator(opts, forbiddenOp)) {
+         m_errorMessage = "Opts contains invalid operator (" + forbiddenOp + ")";
+         bson_destroy(opts);
          bson_destroy(filter);
          mongoc_collection_destroy(collection);
          releaseClient(client);
@@ -554,35 +566,43 @@ bool CMongoDB::validateConnectionParams()
    return true;
 }
 
-// Check raw user-supplied JSON (filter / aggregate pipeline) for operators
-// that allow arbitrary code execution or writes ($where/$function/$accumulator/$merge/$out).
-bool CMongoDB::containsForbiddenOperator(const std::string &json, std::string &outOp)
+// Recursively check every key of a parsed BSON document (filter, opts or pipeline)
+// for operators that allow arbitrary code execution or writes ($where/$function/$accumulator/$merge/$out).
+// Runs on the parsed BSON, not the raw JSON, so escaped keys such as "$where" are caught
+// and string values that merely contain an operator name are not rejected.
+bool CMongoDB::containsForbiddenOperator(const bson_t *doc, std::string &outOp)
 {
    static const std::vector<std::string> FORBIDDEN_OPERATORS = {
        "$where", "$function", "$accumulator", "$merge", "$out"
    };
 
-   for (const std::string &op : FORBIDDEN_OPERATORS) {
-      if (json.find(op) != std::string::npos) {
-         outOp = op;
-         return true;
+   bson_iter_t iter;
+   if (!bson_iter_init(&iter, doc))
+      return false;
+
+   while (bson_iter_next(&iter)) {
+      const char *key = bson_iter_key(&iter);
+      for (const std::string &op : FORBIDDEN_OPERATORS) {
+         if (op == key) {
+            outOp = op;
+            return true;
+         }
+      }
+
+      if (BSON_ITER_HOLDS_DOCUMENT(&iter) || BSON_ITER_HOLDS_ARRAY(&iter)) {
+         const uint8_t *data = nullptr;
+         uint32_t len = 0;
+         if (BSON_ITER_HOLDS_DOCUMENT(&iter))
+            bson_iter_document(&iter, &len, &data);
+         else
+            bson_iter_array(&iter, &len, &data);
+
+         bson_t child;
+         if (bson_init_static(&child, data, len) && containsForbiddenOperator(&child, outOp))
+            return true;
       }
    }
    return false;
-}
-
-// Validate the current filter configuration before running a find.
-bool CMongoDB::validateFind()
-{
-   if (!validateConnectionParams())
-      return false;
-
-   std::string forbiddenOp;
-   if (containsForbiddenOperator(m_filter, forbiddenOp)) {
-      m_errorMessage = "Filter contains invalid operator (" + forbiddenOp + ")";
-      return false;
-   }
-   return true;
 }
 
 // Validate the current aggregation pipeline configuration before running an aggregate.
@@ -595,17 +615,12 @@ bool CMongoDB::validateAggregate()
       m_errorMessage = "Aggregate pipeline not defined.";
       return false;
    }
-
-   std::string forbiddenOp;
-   if (containsForbiddenOperator(m_aggregatePipeline, forbiddenOp)) {
-      m_errorMessage = "Aggregate pipeline contains invalid operator (" + forbiddenOp + ")";
-      return false;
-   }
    return true;
 }
 
 // Build the aggregation pipeline document, e.g. {"pipeline": [ {"$match": {...}}, ... ]}.
 // Returns a heap-allocated bson_t; caller must bson_destroy() it.
+// Returns nullptr and sets m_errorMessage if the JSON is invalid or contains a forbidden operator.
 bson_t *CMongoDB::buildAggregatePipeline()
 {
    std::string json = "{\"pipeline\":" + m_aggregatePipeline + "}";
@@ -615,11 +630,19 @@ bson_t *CMongoDB::buildAggregatePipeline()
       m_errorMessage = std::string("Invalid aggregate pipeline JSON: ") + err.message;
       return nullptr;
    }
+
+   std::string forbiddenOp;
+   if (containsForbiddenOperator(doc, forbiddenOp)) {
+      m_errorMessage = "Aggregate pipeline contains invalid operator (" + forbiddenOp + ")";
+      bson_destroy(doc);
+      return nullptr;
+   }
    return doc;
 }
 
 // Build the filter document from the filter (raw JSON), if present.
 // Returns a heap-allocated bson_t; caller must bson_destroy() it.
+// Returns nullptr and sets m_errorMessage if the JSON is invalid or contains a forbidden operator.
 bson_t *CMongoDB::buildFilter()
 {
    if (m_filter.empty()) {
@@ -630,6 +653,13 @@ bson_t *CMongoDB::buildFilter()
    bson_t *doc = bson_new_from_json(reinterpret_cast<const uint8_t *>(m_filter.c_str()), static_cast<ssize_t>(m_filter.size()), &err);
    if (!doc) {
       m_errorMessage = std::string("Invalid filter JSON: ") + err.message;
+      return nullptr;
+   }
+
+   std::string forbiddenOp;
+   if (containsForbiddenOperator(doc, forbiddenOp)) {
+      m_errorMessage = "Filter contains invalid operator (" + forbiddenOp + ")";
+      bson_destroy(doc);
       return nullptr;
    }
    return doc;
@@ -668,6 +698,11 @@ void CMongoDB::fillDestList(const bson_t *doc, EXTqlist *rowList)
             colPos[fieldName] = addDateTimeColToEXTqlist(rowList, fieldName.c_str());
             colTypes[fieldName] = dtDATE_TIME;
             break;
+         case dtNULL:
+            // A null carries no type information, so the column stays character; the value is set to #NULL.
+            colPos[fieldName] = addCharacterColToEXTqlist(rowList, maxcharlen, fieldName.c_str());
+            colTypes[fieldName] = dtNULL;
+            break;
          default:
             colPos[fieldName] = addCharacterColToEXTqlist(rowList, maxcharlen, fieldName.c_str());
             colTypes[fieldName] = dtCHARACTER;
@@ -694,7 +729,7 @@ void CMongoDB::fillDestList(const bson_t *doc, EXTqlist *rowList)
             longToEXTqlist(newRow, colPos[fieldName], static_cast<long>(bson_iter_bool(&iter)), rowList);
             break;
          case dtDOUBLE:
-            doubleToEXTqlist(newRow, colPos[fieldName], bson_iter_double(&iter), rowList);
+            doubleToEXTqlist(newRow, colPos[fieldName], getElementDouble(iter), rowList);
             break;
          case dtDATE_TIME:
             dateTimeToEXTqlist(newRow, colPos[fieldName], std::chrono::milliseconds(bson_iter_date_time(&iter)), rowList);
@@ -853,4 +888,22 @@ DataTypes CMongoDB::getElementType(const bson_iter_t &iter)
    default:
       return dtCHARACTER;
    }
+}
+
+// Read a numeric BSON element (double or Decimal128) as a double.
+// Decimal128 has no direct conversion in libbson, so it goes through its string form;
+// std::from_chars is used because, unlike strtod, it ignores the process locale.
+double CMongoDB::getElementDouble(const bson_iter_t &iter)
+{
+   if (bson_iter_type(&iter) != BSON_TYPE_DECIMAL128)
+      return bson_iter_double(&iter);
+
+   bson_decimal128_t dec;
+   bson_iter_decimal128(&iter, &dec);
+   char buf[BSON_DECIMAL128_STRING];
+   bson_decimal128_to_string(&dec, buf);
+
+   double value = 0.0;
+   std::from_chars(buf, buf + std::strlen(buf), value);
+   return value;
 }

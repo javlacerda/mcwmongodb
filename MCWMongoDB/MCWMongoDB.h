@@ -82,9 +82,9 @@ private:
 
    std::string getElementValue(const bson_iter_t &iter);
    DataTypes getElementType(const bson_iter_t &iter);
+   double getElementDouble(const bson_iter_t &iter);
    bool validateConnectionParams();
-   bool containsForbiddenOperator(const std::string &json, std::string &outOp);
-   bool validateFind();
+   bool containsForbiddenOperator(const bson_t *doc, std::string &outOp);
    bool validateAggregate();
    bson_t *buildFilter();
    bson_t *buildAggregatePipeline();
